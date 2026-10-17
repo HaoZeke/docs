@@ -4,7 +4,7 @@ In this approach, you use the EESSI build bot (`EESSI/eessi-bot-software-layer`)
 ## Requirements
 In order to have an EESSI-like build workflow, we need:
 
-- Infrastructure for a site-specific CVMFS repository (Stratum 0, Stratum 1, proxies, client configuration)
+- Infrastructure for a site-specific CVMFS repository (Stratum 0, Stratum 1, proxies, client configuration); the Stratum 0 can keep its data [in an S3 bucket](#stratum0_s3)
 - An instance of the EESSI build bot
 - A bucket in an AWS S3-compatible object store (though you could work around this)
 - A GitHub organization on which you can install GitHub Apps
@@ -242,6 +242,89 @@ sudo cvmfs_server publish -m "Add .cvfmsdirtab file and remove new_repository fi
 echo "Setting up a cronjob for daily whitelist signing"
 sudo bash -c "echo '0 11 * * * root /usr/bin/cvmfs_server resign $repo_name' > /etc/cron.d/cvmfs_resign"
 ```
+
+### Keeping the Stratum 0's data in an S3 bucket (optional) { #stratum0_s3 }
+
+By default, `cvmfs_server mkfs` keeps the repository's data under `/srv/cvmfs/<repo_name>` on the Stratum 0's own disk, and Apache on the Stratum 0 serves it to the Stratum 1 servers. The Stratum 0 can instead write every object straight into an S3 bucket, which is useful when the Stratum 0 is a small VM, when its disk is not the place you want a repository to live, or when you already run object storage. The build bot's staging bucket is unrelated to this: that one holds tarballs before ingestion, this one holds the repository itself. Both can live on the same S3 service.
+
+CVMFS supports any S3-compatible service for this (AWS, Ceph RGW, MinIO, SeaweedFS, ...). The steps below were verified with SeaweedFS running on the Stratum 0 itself; only the host, port and keys change for another service.
+
+**1. Write the S3 settings for the repository**
+
+Keep them root-only, since they hold the keys:
+
+``` { .bash .copy }
+repo_name=name.sitename.tld
+s3_host=<IP_OR_DNS_NAME_OF_S3_ENDPOINT>
+s3_port=8333
+s3_bucket=cvmfs
+
+sudo bash -c "cat > /etc/cvmfs/s3-${repo_name}.conf" << EOF
+CVMFS_S3_HOST=${s3_host}
+CVMFS_S3_PORT=${s3_port}
+CVMFS_S3_BUCKET=${s3_bucket}
+CVMFS_S3_ACCESS_KEY=<ACCESS_KEY>
+CVMFS_S3_SECRET_KEY=<SECRET_KEY>
+# path-style URLs (http://host:port/bucket/...); set true for a service that only answers bucket.host
+CVMFS_S3_DNS_BUCKETS=false
+CVMFS_S3_FLAVOR=awsv4
+CVMFS_S3_REGION=us-east-1
+EOF
+sudo chmod 0600 /etc/cvmfs/s3-${repo_name}.conf
+```
+
+The bucket must exist before the next step, and `mkfs` refuses a bucket that already holds objects of a repository: empty it (or make a new one) when you recreate the repository. Note that `cvmfs_server rmfs` removes the repository's configuration on the Stratum 0 but leaves the objects in the bucket.
+
+**2. Create the repository with the bucket as its storage**
+
+`-s` points at the settings above, and `-w` is the URL under which the repository's objects can be fetched back from the bucket. The Stratum 1 servers use the same URL, so the bucket (or at least this prefix of it) has to allow anonymous reads:
+
+``` { .bash .copy }
+sudo cvmfs_server mkfs -o root -s /etc/cvmfs/s3-${repo_name}.conf -w http://${s3_host}:${s3_port}/${s3_bucket} ${repo_name}
+```
+
+Everything after this is the same as for a repository on local disk: `.cvmfsdirtab`, the daily `resign` cronjob, `cvmfs_server transaction`, `publish` and `ingest`, and so the ingestion script described [below](#set-up-automatic-ingestion-on-cvmfs-stratum-0-optional) runs unchanged. The difference is where `publish` puts the objects: `/srv/cvmfs/${repo_name}` stays empty, and `cvmfs_server info ${repo_name}` lists the S3 upstream storage. Apache on the Stratum 0 is not used for the repository's data.
+
+**3. Point the Stratum 1 servers at the bucket**
+
+In the [Stratum 1 setup](#setting-up-a-cvmfs-stratum-1), replace the Stratum 0's URL with the bucket's:
+
+``` { .bash .copy }
+sudo cvmfs_server add-replica -o $USER http://${s3_host}:${s3_port}/${s3_bucket}/${repo_name} /etc/cvmfs/keys/${site_tld}/
+```
+
+The first `snapshot` and the synchronization cronjob are the same. With SeaweedFS on the Stratum 0, a revision published there reached a client through the Stratum 1 within one snapshot interval, so the S3 detour adds no delay worth noting.
+
+**Running SeaweedFS as the S3 service**
+
+If you have no object storage yet, [SeaweedFS](https://github.com/seaweedfs/seaweedfs) runs master, volume, filer and S3 gateway in one process, and is enough for a site repository. On the Stratum 0, as root:
+
+``` { .bash .copy }
+weed_version=<SEAWEEDFS_VERSION>
+wget https://github.com/seaweedfs/seaweedfs/releases/download/${weed_version}/linux_amd64.tar.gz
+tar xzf linux_amd64.tar.gz -C /usr/local/bin weed
+mkdir -p /var/lib/seaweedfs /etc/seaweedfs
+
+# one identity that may write (the Stratum 0's publisher), anonymous reads for the Stratum 1 servers
+cat > /etc/seaweedfs/s3.json << EOF
+{
+  "identities": [
+    {"name": "publisher", "credentials": [{"accessKey": "<ACCESS_KEY>", "secretKey": "<SECRET_KEY>"}],
+     "actions": ["Read", "Write", "List", "Tagging", "Admin"]},
+    {"name": "anonymous", "actions": ["Read:cvmfs"]}
+  ]
+}
+EOF
+
+# bind to the address the Stratum 1 servers reach, not to the public one
+weed server -dir=/var/lib/seaweedfs -ip=${s3_host} -ip.bind=${s3_host} \
+  -master.volumeSizeLimitMB=512 -volume.max=24 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json &
+
+# the bucket
+echo "s3.bucket.create -name cvmfs" | weed shell -master=${s3_host}:9333
+```
+
+Run `weed server` from a systemd unit rather than from a shell in practice, and keep the S3 port reachable from the Stratum 1 servers only (a firewall rule, or a private network between them). `weed shell -master=${s3_host}:9333` and `echo s3.bucket.list | weed shell ...` show the state of the store.
 
 ### Sanity checking your Stratum 0 setup
 
