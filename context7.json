@@ -1,0 +1,19 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "eessi-docs",
+  "description": "Documentation for the European Environment for Scientific Software Installations (EESSI)",
+  "folders": [
+    "docs"
+  ],
+  "excludeFolders": [
+    "build",
+    "dist",
+    ".git",
+    "node_modules",
+    "__pycache__"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE"
+  ]
+}
